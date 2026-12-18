@@ -119,6 +119,9 @@ func TestInterceptBatchDecideHTTP(t *testing.T) {
 		return out
 	}
 
+	if high := batch(fmt.Sprintf(`{"ids":[%d],"decision":"allowed"}`, id3)); high.Failed != 1 || high.Decided != 0 {
+		t.Fatalf("batch allowed high risk: %+v", high)
+	}
 	// Duplicates are decided once.
 	out := batch(fmt.Sprintf(`{"ids":[%d,%d,%d],"decision":"allowed"}`, id1, id2, id1))
 	if out.Decided != 2 || out.Failed != 0 || len(out.Results) != 2 || out.Results[0] != (result{ID: id1, OK: true}) || out.Results[1] != (result{ID: id2, OK: true}) {

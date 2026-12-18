@@ -264,20 +264,16 @@ func restrictedRole(t *testing.T) {
 		t.Fatalf("open an existing file with O_TRUNC: %v", err)
 	}
 	f2.Close()
-	// A same-directory rename needs no REFER right on any ABI.
-	if err := os.Rename(filepath.Join(root, "workspace", "new"), filepath.Join(root, "workspace", "renamed")); err != nil {
-		t.Fatalf("rename inside one directory: %v", err)
-	}
-	// Moving between two writable directories is the REFER right (ABI 2+). On
-	// ABI 1 the kernel refuses the reparenting with EXDEV, which is why the
-	// support table recommends ABI 2+ for atomic cross-directory moves.
-	renameErr := os.Rename(filepath.Join(root, "workspace", "renamed"), filepath.Join(root, "staging", "moved"))
-	if abi := landlock.ABI(); abi < 2 {
-		if !errors.Is(renameErr, unix.EXDEV) {
-			t.Fatalf("cross-directory rename on ABI %d: expected EXDEV, got %v", abi, renameErr)
+	// Removing the source is forbidden even inside a writable directory.
+	src := filepath.Join(root, "workspace", "new")
+	for _, dir := range []string{"workspace", "staging"} {
+		err := os.Rename(src, filepath.Join(root, dir, "renamed"))
+		if !errors.Is(err, unix.EACCES) && !errors.Is(err, unix.EXDEV) {
+			t.Fatalf("rename to %s: %v", dir, err)
 		}
-	} else if renameErr != nil {
-		t.Fatalf("cross-directory rename on ABI %d: %v", abi, renameErr)
+	}
+	if err := os.Remove(src); !errors.Is(err, unix.EACCES) {
+		t.Fatalf("unlink: %v", err)
 	}
 
 	// Denied read: a file with no rule anywhere in the policy.

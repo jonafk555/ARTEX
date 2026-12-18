@@ -412,6 +412,10 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 	// On a target request "allowed" pins the addresses the request displayed.
 	// Every human decision records who took it and from where.
 	if err := s.m.interceptor.Decide(id, req.Decision == "allowed", s.approver(r), clientIP(r, s.trustedProxies)); err != nil {
+		if errors.Is(err, intercept.ErrRedTeamRequired) {
+			writeErr(w, 403, err.Error())
+			return
+		}
 		if errors.Is(err, intercept.ErrAlreadyDecided) {
 			writeErr(w, 409, err.Error())
 			return
@@ -482,7 +486,7 @@ func (s *Server) interceptBatchDecide(w http.ResponseWriter, r *http.Request) {
 	decided := 0
 	for _, id := range ids {
 		res := batchDecideResult{ID: id, OK: true}
-		if err := s.m.interceptor.Decide(id, req.Decision == "allowed", approver, addr); err != nil {
+		if err := s.m.interceptor.DecideBatchItem(id, req.Decision == "allowed", approver, addr); err != nil {
 			res.OK, res.Error = false, err.Error()
 		} else {
 			decided++
@@ -862,9 +866,15 @@ func (s *Server) interceptDetail(w http.ResponseWriter, r *http.Request) {
 	// derived here so the UI never parses the command.
 	out := struct {
 		*db.InterceptDetail
-		AlwaysAllowPrefix string `json:"always_allow_prefix,omitempty"`
+		FileAudit         []db.FileAuditEvent `json:"file_audit,omitempty"`
+		AlwaysAllowPrefix string              `json:"always_allow_prefix,omitempty"`
 	}{InterceptDetail: detail}
-	if detail.Status == "pending" {
+	out.FileAudit, err = pg.FileAudit(r.Context(), detail.Audit)
+	if err != nil {
+		writeErr(w, 500, "file audit unavailable")
+		return
+	}
+	if detail.Status == "pending" && (detail.Audit == nil || !detail.Audit.HumanOnly) {
 		if prefix, err := intercept.AlwaysAllowPrefix(detail.ToolName, detail.ToolInput); err == nil {
 			out.AlwaysAllowPrefix = strings.Join(prefix, " ")
 		}

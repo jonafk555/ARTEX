@@ -237,6 +237,15 @@ const executionLabels: Record<InterceptAudit["execution_status"], string> = {
   unknown: t("Execution result unknown"),
 };
 
+function AuditTime({ value }: { value?: string }) {
+  if (!value || !Number.isFinite(Date.parse(value))) return <>—</>;
+  return (
+    <time dateTime={value} title={value}>
+      {new Date(value).toISOString().replace("T", " ").replace("Z", " UTC")}
+    </time>
+  );
+}
+
 function ModelReviewContext({ input }: { input: InterceptReviewInput }) {
   return (
     <section className="flex min-w-0 flex-col gap-4" aria-label={t("Model review context")}>
@@ -465,12 +474,83 @@ export function ApprovalDetail({
   if (row.status === "pending") execution = t("Not started");
   if (audit && audit.correlation !== "exact" && audit.effective_action === "allow")
     execution = t("No linked execution result");
+  const path = row.tool_input?.file_path ?? row.tool_input?.notebook_path ?? row.tool_input?.path;
+  const fileEvents = detail?.file_audit ?? [];
+  const stages = [
+    { label: t("Requested at"), value: row.created_at },
+    { label: t("Decided at"), value: current.decided_at },
+    { label: execution, value: audit?.execution_ended_at },
+  ];
   const command = typeof row.tool_input?.command === "string" ? row.tool_input.command : undefined;
   let initialLabel = source(row) === "model" ? t("Model initial decision") : t("Rule initial decision");
   if (audit?.model_fallback) initialLabel = t("Model error fallback");
 
   return (
     <div className="flex min-w-0 flex-col gap-4 p-3 sm:p-5">
+      <ol className="grid gap-2 sm:grid-cols-3" aria-label={t("Review timeline")}>
+        {stages.map(({ label, value }, index) => (
+          <li key={label} className="rounded-lg border p-3 text-xs">
+            <div className="mb-1 flex items-center gap-2 font-medium">
+              <Badge variant={value ? "secondary" : "outline"}>{index + 1}</Badge>
+              {label}
+            </div>
+            <span className="text-muted-foreground tabular-nums">
+              <AuditTime value={value} />
+            </span>
+          </li>
+        ))}
+      </ol>
+      {current.status === "pending" && audit?.red_team_only && (
+        <Badge variant="outline">{t("Only designated red team reviewers can approve this request.")}</Badge>
+      )}
+      {current.status === "pending" && (audit?.human_only || row.risk?.level === "high") ? (
+        <Alert variant="destructive">
+          <ShieldAlertIcon />
+          <AlertDescription>
+            {t(
+              "Verify scope and file changes. Kernel, driver and memory operations can crash the host. Refer them to the human red team.",
+            )}
+          </AlertDescription>
+        </Alert>
+      ) : null}
+      {typeof path === "string" && ["Write", "Edit", "MultiEdit", "NotebookEdit"].includes(row.tool_name) ? (
+        <CodeBlock label={t("Requested write path")} text={path} />
+      ) : null}
+      {fileEvents.length > 0 && (
+        <section className="space-y-3 rounded-xl border p-4">
+          <h3 className="font-medium text-sm">{t("File write audit")}</h3>
+          <ol className="space-y-3 border-l-2 pl-4">
+            {fileEvents.map((event) => (
+              <li key={event.time + event.stage + event.path} className="space-y-1 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  {event.stage === "write_verified" && <Badge>{t("Verified by reading back")}</Badge>}
+                  {event.stage === "write_failed" && (
+                    <Badge variant="destructive">{t("Write or verification failed")}</Badge>
+                  )}
+                  {event.stage === "write_planned" && (
+                    <Badge variant="outline">{t("Content archived before write")}</Badge>
+                  )}
+                  <AuditTime value={event.time} />
+                  <span>{event.bytes} B</span>
+                </div>
+                <code className="block break-all">{event.path}</code>
+                <code className="block break-all text-muted-foreground">SHA-256 {event.sha256}</code>
+              </li>
+            ))}
+          </ol>
+          <p className="text-muted-foreground text-xs">
+            {t("Only a verified event confirms that the file matched the archived content at readback.")}
+          </p>
+        </section>
+      )}
+      {current.status === "denied" && current.decided_by === "human" && (
+        <Alert>
+          <ShieldAlertIcon />
+          <AlertDescription>
+            {t("Human refusal locks further protected operations in this task or conversation.")}
+          </AlertDescription>
+        </Alert>
+      )}
       <div className="grid min-w-0 gap-5 rounded-xl border bg-muted/20 p-4 lg:grid-cols-2">
         <div className="flex min-w-0 flex-col gap-3">
           <CodeBlock
@@ -514,10 +594,6 @@ export function ApprovalDetail({
             <dd className="break-words">
               <ApprovalOrigin row={current} detail />
             </dd>
-            <dt className="text-muted-foreground">{t("Requested at")}</dt>
-            <dd>{formatShortDateTime(row.created_at, { empty: "—" })}</dd>
-            <dt className="text-muted-foreground">{t("Decided at")}</dt>
-            <dd>{formatShortDateTime(current.decided_at, { empty: "—" })}</dd>
             <dt className="text-muted-foreground">{t("Decided by")}</dt>
             <dd>
               <DecidedByBadge row={current} />
@@ -1020,6 +1096,7 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
   // the error, and chunks already decided stay decided. A failed id stays
   // pending and selected, with its error listed.
   const batchDecide = async (decision: "allowed" | "denied") => {
+    if (decision === "allowed" && selectedHigh) return;
     const ids = selectedRows.map((row) => row.id);
     if (!ids.length || decisionLock.current) return;
     decisionLock.current = true;
@@ -1209,10 +1286,13 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
           />
           <div className="flex flex-wrap items-center justify-between gap-2 border-t px-4 py-3 text-sm">
             <span className="text-muted-foreground">{t("{count} selected", { count: selectedRows.length })}</span>
+            {selectedHigh > 0 && (
+              <span className="text-destructive">{t("Review high-risk requests individually.")}</span>
+            )}
             <div className="flex flex-wrap gap-2">
               <Button
                 size="sm"
-                disabled={deciding || !selectedRows.length}
+                disabled={deciding || !selectedRows.length || selectedHigh > 0}
                 onClick={() => dispatch({ type: "batchChanged", patch: { decision: "allowed" } })}
               >
                 <CheckIcon data-icon="inline-start" />

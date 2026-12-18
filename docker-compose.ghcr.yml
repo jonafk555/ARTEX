@@ -84,6 +84,7 @@ services:
       # Optional: key for secrets at rest; empty = keys/secret.key (generated at
       # first start).
       ARTEX_SECRET_KEY: ${ARTEX_SECRET_KEY:-}
+      ARTEX_RED_TEAM_APPROVERS: ${ARTEX_RED_TEAM_APPROVERS:-}
       ARTEX_TRUSTED_PROXIES: ${ARTEX_TRUSTED_PROXIES:-}
       # Untrusted-output boundary: on by default (empty = on); set 0 to disable.
       ARTEX_UNTRUSTED_BOUNDARY: ${ARTEX_UNTRUSTED_BOUNDARY:-}

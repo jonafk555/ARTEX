@@ -57,7 +57,8 @@ type InterceptAudit struct {
 	ApproverAddr string `json:"approver_addr,omitempty"`
 	// HumanOnly marks a request Turbo never accepts: only an operator decides
 	// it. It is set when the row is written and never changes.
-	HumanOnly bool `json:"human_only,omitempty"`
+	HumanOnly   bool `json:"human_only,omitempty"`
+	RedTeamOnly bool `json:"red_team_only,omitempty"`
 }
 
 // JudgeAnswer is the judge's closed answer to one code-owned question: Answer is

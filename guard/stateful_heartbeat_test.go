@@ -25,7 +25,7 @@ func TestGuardPrePostHooksRefreshStatefulLeaseHeartbeat(t *testing.T) {
 
 	// After 250s (<300s), preToolUse refreshes lastBeat even for a read-only call.
 	now = now.Add(250 * time.Second)
-	res := g.preToolUse(ctx, hook.Event{ToolName: "WebFetch", Input: json.RawMessage(`{"url":"https://api.lab.local/health"}`)})
+	res := g.evaluate(ctx, hook.Event{ToolName: "WebFetch", Input: json.RawMessage(`{"url":"https://api.lab.local/health"}`)}, intercept.Decision{})
 	if res.Decision == "block" {
 		t.Fatalf("unexpected block on read-only call: %v", res)
 	}
@@ -74,13 +74,13 @@ func TestGuardPreToolUseEnforcesStatefulCheckWithoutInterceptor(t *testing.T) {
 		{"target-only inactive gate", NewTargetOnly(intercept.New(nil))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if res := tc.g.preToolUse(ctx, evLease); res.Decision != "block" {
+			if res := tc.g.evaluate(ctx, evLease, intercept.Decision{}); res.Decision != "block" {
 				t.Fatalf("expected stateful mutation lease block, got %+v", res)
 			}
-			if res := tc.g.preToolUse(ctx, evNoBaseline); res.Decision != "block" {
+			if res := tc.g.evaluate(ctx, evNoBaseline, intercept.Decision{}); res.Decision != "block" {
 				t.Fatalf("expected stateful missing-baseline block, got %+v", res)
 			}
-			if res := tc.g.preToolUse(ctx, evReadOnly); res.Decision == "block" {
+			if res := tc.g.evaluate(ctx, evReadOnly, intercept.Decision{}); res.Decision == "block" {
 				t.Fatalf("read-only GET should not be blocked, got %+v", res)
 			}
 		})

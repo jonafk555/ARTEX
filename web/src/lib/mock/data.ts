@@ -3657,6 +3657,7 @@ export const interceptHistory: InterceptApprovalRow[] = [
   },
   {
     id: 93,
+    risk: { level: "high", score: 85, reasons: ["Demo risk rating"] },
     task_id: "t-acme-web",
     agent_name: "work#7",
     tool_name: "bash",
@@ -3726,6 +3727,8 @@ export const interceptDetails: Record<number, InterceptAudit> = {
     execution_ended_at: T("2026-11-14T08:00:03Z"),
   },
   93: {
+    human_only: true,
+    red_team_only: true,
     run_id: "demo-run-review",
     tool_use_id: "call-pending-review",
     correlation: "exact",

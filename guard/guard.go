@@ -1,10 +1,7 @@
 // Package guard implements the safety boundary layer (docs §11): an audit log,
 // user-configured intercept-rule evaluation, and Observer/G5 failure attribution.
 // Every tool call passes through the PreToolUse hook before executing.
-// (The RoE authorization-scope mechanism was removed; a replacement may be added
-// later.) Destructive/exfil gating is no longer hard-coded here — it lives in the
-// DB intercept rules (seeded as ordinary [built-in] rules, so users can disable or
-// delete them), evaluated via applyIntercept.
+// Mandatory safety decisions precede configurable approvals.
 package guard
 
 import (
@@ -25,11 +22,12 @@ import (
 
 // AuditEntry records one gated tool call.
 type AuditEntry struct {
-	TS      int64  `json:"ts"`
-	Tool    string `json:"tool"`
-	Action  string `json:"action"` // allow|block
-	Reason  string `json:"reason,omitempty"`
-	Command string `json:"command,omitempty"`
+	RecordedAt time.Time `json:"recorded_at"`
+	TS         int64     `json:"ts"`
+	Tool       string    `json:"tool"`
+	Action     string    `json:"action"` // allow|block
+	Reason     string    `json:"reason,omitempty"`
+	Command    string    `json:"command,omitempty"`
 }
 
 // Guard enforces the side-effect policy via agent-core hooks.
@@ -58,7 +56,7 @@ func NewWithInterceptor(ic *intercept.Interceptor) *Guard { return newGuard(ic) 
 func NewTargetOnly(ic *intercept.Interceptor) *Guard {
 	g := &Guard{attrib: map[string]int{}, interceptor: ic, targetOnly: true}
 	g.setGate(ic)
-	g.reg = hook.NewRegistry().On(hook.PreToolUse, g.preToolUse)
+	g.reg = hook.NewRegistry().On(hook.PreToolUse, g.preToolUse).On(hook.PostToolUse, g.auditResult)
 	return g
 }
 
@@ -101,10 +99,34 @@ func WithAdvisor(ctx context.Context, a Advisor) context.Context {
 }
 
 func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
+	tool, input, _ := intercept.UnwrapExtraTool(ev.ToolName, ev.Input)
+	mandatory := intercept.MandatoryReview(tool, input)
+	if ev.ToolName == "ExecuteExtraTool" && mandatory.Action == "" {
+		mandatory = intercept.Decision{Action: "ask", HumanOnly: true, RedTeamOnly: true, Message: "Review the external tool and authorized scope."}
+	}
+
+	if err := g.interceptor.AuditEvent(ctx, ev.ToolName, "requested", "", "", ev.Input); err != nil {
+		if mandatory.Action == "deny" {
+			return g.block(ev.ToolName, mandatory.Message, toolAuditCommand(ev))
+		}
+		return g.block(ev.ToolName, "Audit service unavailable. Execution blocked.", toolAuditCommand(ev))
+	}
+	res := g.evaluate(ctx, ev, mandatory)
+	stage := "permitted"
+	if res.Decision == "block" {
+		stage = "blocked"
+	}
+	if err := g.interceptor.AuditEvent(ctx, ev.ToolName, stage, "", "", ev.Input); err != nil && stage == "permitted" {
+		return g.block(ev.ToolName, "Decision log unavailable. Execution blocked.", toolAuditCommand(ev))
+	}
+	return res
+}
+
+func (g *Guard) evaluate(ctx context.Context, ev hook.Event, mandatory intercept.Decision) hook.Result {
 	intercept.TouchStatefulHeartbeat(ctx)
 	cmd := toolAuditCommand(ev)
 	var decided bool
-	res := g.applyIntercept(ctx, ev, cmd, &decided)
+	res := g.applyIntercept(ctx, ev, cmd, &decided, mandatory)
 	if res.Decision != "block" {
 		if err := intercept.CheckStatefulTool(ctx, ev.ToolName, ev.Input, "", ""); err != nil {
 			res = g.block(ev.ToolName, systemBlockMessage(err.Error()), cmd)
@@ -136,7 +158,7 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 // shell_open's command, shell_send's text. Other tools record an empty command.
 func toolAuditCommand(ev hook.Event) string {
 	switch ev.ToolName {
-	case "Bash", "shell_open":
+	case "Bash", "shell_open", "Monitor":
 		var in struct {
 			Command string `json:"command"`
 		}
@@ -192,7 +214,7 @@ func (g *Guard) gateScope(ctx context.Context) (intercept.TargetScope, bool) {
 //
 // decided is set when the call that passes was decided by a rule, the judge or
 // a person (an allow, an answered ask, an approved target request).
-func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string, decided *bool) hook.Result {
+func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string, decided *bool, mandatory intercept.Decision) hook.Result {
 	if g.targetOnly && g.interceptor != nil {
 		// The planner and the main agent run Bash too (#124, F11): the built-in
 		// deny rules apply to them, before the target gate. User rules and the
@@ -210,6 +232,25 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string, d
 	// scope covers everything it dispatches, so a rule keyed on the inner name
 	// applies even when the inner name is not listed separately.
 	innerTool, innerInput, wrapped := intercept.UnwrapExtraTool(ev.ToolName, ev.Input)
+
+	if mandatory.Action == "ask" {
+		switch innerTool {
+		case "Write", "Edit", "MultiEdit", "NotebookEdit":
+		default:
+			if !gated {
+				mandatory = intercept.Decision{Action: "deny", Message: "Target gate unavailable or disabled. Execution blocked."}
+			}
+		}
+		if mandatory.Action == "ask" && !g.interceptor.ReviewAvailable(ctx) {
+			mandatory = intercept.Decision{Action: "deny", Message: "Protected actions locked after refusal or unavailable review history. Do not retry."}
+		}
+	}
+	if mandatory.Action == "deny" {
+		if g.interceptor != nil {
+			g.interceptor.Log(intercept.WithCall(ctx, ev.ToolName, ev.Input), intercept.ConvIDFromContext(ctx), mandatory, innerTool, innerInput, "denied")
+		}
+		return g.block(ev.ToolName, systemBlockMessage(mandatory.Message), cmd)
+	}
 	rules := !g.targetOnly && g.interceptor != nil && g.interceptor.IsToolEnabled(ev.ToolName)
 	innerRules := !g.targetOnly && g.interceptor != nil && wrapped &&
 		(g.interceptor.IsToolEnabled(ev.ToolName) || g.interceptor.IsToolEnabled(innerTool))
@@ -217,7 +258,7 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string, d
 	// approval, in the target-only guard too; see intercept.MatchPersistence.
 	persist := g.interceptor != nil && intercept.IsPersistenceTool(ev.ToolName)
 	innerPersist := g.interceptor != nil && wrapped && intercept.IsPersistenceTool(innerTool)
-	if !rules && !innerRules && !gated && !persist && !innerPersist {
+	if mandatory.Action == "" && !rules && !innerRules && !gated && !persist && !innerPersist {
 		return hook.Result{}
 	}
 	ctx = intercept.WithCall(ctx, ev.ToolName, ev.Input)
@@ -225,6 +266,7 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string, d
 	// stricter decision of the two wins, so a wrapper rule can never relax the
 	// decision on the tool it runs.
 	var d ruleDecision
+	d.consider(mandatory, innerTool, innerInput, mandatory.Action != "")
 	if innerPersist {
 		dec, ok := g.interceptor.MatchPersistence(innerTool, innerInput)
 		d.consider(dec, innerTool, innerInput, ok)
@@ -275,6 +317,11 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string, d
 		}
 		ask = &dec
 	}
+	if len(unpinned) > 0 && mandatory.Action == "ask" {
+		dec.Action, dec.Message = "deny", "Target outside preapproved scope. Do not retry."
+		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, d.tool, d.input, "denied")
+		return g.block(ev.ToolName, systemBlockMessage(dec.Message), cmd)
+	}
 	if len(unpinned) > 0 {
 		res, merged := g.requestTargets(ctx, scope, ev, unpinned, ask)
 		if res.Code != "" {
@@ -287,8 +334,16 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string, d
 	}
 	if ask != nil {
 		convID := intercept.ConvIDFromContext(ctx)
-		if !g.interceptor.HandleAsk(ctx, convID, dec, d.tool, d.input) {
+		if !g.interceptor.HandleAsk(ctx, convID, dec, d.tool, d.input) || (mandatory.Action == "ask" && !g.interceptor.ReviewAvailable(ctx)) {
 			return g.block(ev.ToolName, systemBlockMessage("manual approval not granted (user rejected or approval timed out)"), cmd)
+		}
+		if mandatory.Action == "ask" && gated {
+			if !scope.Enabled() {
+				return g.block(ev.ToolName, systemBlockMessage("Scope disabled during review"), cmd)
+			}
+			if targets, check := g.gate.CheckTargets(ctx, scope, ev.ToolName, ev.Input); check.Code != "" || len(targets) > 0 {
+				return g.block(ev.ToolName, systemBlockMessage("Target authorization changed during review"), cmd)
+			}
 		}
 	}
 	return hook.Result{}
@@ -428,10 +483,24 @@ func capBlockReason(s string) string {
 
 var reBlocked = regexp.MustCompile(`(?i)\b(403|forbidden|waf|blocked|rate.?limit|429|captcha|denied)\b`)
 
-// postToolUse is the Observer failure-attribution hook (G5): it classifies tool
+// The post-tool hook also handles Observer failure-attribution hook (G5): it classifies tool
 // results into blocked / error / ok so the planner can change strategy instead
 // of giving up at a WAF.
+func (g *Guard) auditResult(ctx context.Context, ev hook.Event) hook.Result {
+	stage := "completed"
+	if ev.IsError {
+		stage = "failed"
+	}
+	if g.interceptor != nil {
+		if err := g.interceptor.AuditEvent(ctx, ev.ToolName, stage, "", "", ev.Input); err != nil {
+			g.record(ev.ToolName, "audit_error", "Result logging failed", "")
+		}
+	}
+	return hook.Result{}
+}
+
 func (g *Guard) postToolUse(ctx context.Context, ev hook.Event) hook.Result {
+	g.auditResult(ctx, ev)
 	intercept.TouchStatefulHeartbeat(ctx)
 	if !ev.IsError {
 		intercept.RecordStatefulReadOnly(ctx, ev.ToolName, ev.Input, "", "")
@@ -469,7 +538,8 @@ func (g *Guard) block(tool, reason, cmd string) hook.Result {
 func (g *Guard) record(tool, action, reason, cmd string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.audit = append(g.audit, AuditEntry{TS: time.Now().Unix(), Tool: tool, Action: action, Reason: reason, Command: cmd})
+	now := time.Now().UTC()
+	g.audit = append(g.audit, AuditEntry{RecordedAt: now, TS: now.Unix(), Tool: tool, Action: action, Reason: reason, Command: cmd})
 	if len(g.audit) > 2000 {
 		g.audit = g.audit[len(g.audit)-2000:]
 	}

@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/Autumn-27/artex/intercept"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -66,7 +67,7 @@ type confinedFileTool struct {
 	run  func(*workRoot, json.RawMessage, *actool.ToolContext) (actool.Result, error)
 }
 
-func (t *confinedFileTool) Call(_ context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+func (t *confinedFileTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 	dir := ""
 	if tc != nil {
 		dir = tc.WorkingDir
@@ -85,6 +86,18 @@ func (t *confinedFileTool) Call(_ context.Context, in json.RawMessage, tc *actoo
 			return
 		}
 		defer w.Close()
+		if scope, scoped := intercept.TargetScopeFromContext(ctx); scoped || (tc != nil && tc.ToolUseID != "") {
+			w.audit = func(stage, path string, data []byte) error {
+				var id string
+				if tc != nil {
+					id = tc.ToolUseID
+				}
+				if err := scope.Interceptor.AuditEvent(ctx, t.Name(), stage, path, id, data); err != nil {
+					return errors.New("file audit unavailable")
+				}
+				return nil
+			}
+		}
 		res, err = t.run(w, in, tc)
 		capture = w.captured
 	})
@@ -107,6 +120,7 @@ type workRoot struct {
 	// captured is set by capture: the result text still has to go through
 	// actool.Capture once the call has left the file tool identity.
 	captured bool
+	audit    func(stage, path string, data []byte) error
 }
 
 // capture returns s unbounded and marks the call for actool.Capture in Call.
@@ -220,12 +234,37 @@ func (w *workRoot) readFile(rel string) ([]byte, error) {
 
 // writeFile replaces the contents of rel, creating it when missing. The checks run
 // on the opened file before it is truncated.
-func (w *workRoot) writeFile(rel string, data []byte) error {
+func (w *workRoot) writeFile(rel string, data []byte) (result error) {
+	verified := false
+	if w.audit != nil {
+		path := filepath.Join(w.dir, rel)
+		if err := w.audit("write_planned", path, data); err != nil {
+			return err
+		}
+		defer func() {
+			stage := "write_verified"
+			if result != nil || !verified {
+				stage = "write_failed"
+			}
+			if err := w.audit(stage, path, data); err != nil {
+				result = errors.Join(result, errors.New("completion audit failed, file may have changed; stop and review"))
+			}
+		}()
+	}
+	if dir := filepath.Dir(rel); dir != "." {
+		if err := w.MkdirAll(dir, 0o775); err != nil {
+			return err
+		}
+	}
 	if fi, err := w.Stat(rel); err == nil && !fi.Mode().IsRegular() {
 		return errNotRegular
 	}
 	// 0664: the executor group shares the workspace tree (server/execpriv.go).
-	f, err := w.OpenFile(rel, os.O_WRONLY|os.O_CREATE, 0o664)
+	flags := os.O_WRONLY
+	if w.audit != nil {
+		flags = os.O_RDWR
+	}
+	f, err := w.OpenFile(rel, flags|os.O_CREATE, 0o664)
 	if err != nil {
 		return err
 	}
@@ -240,6 +279,20 @@ func (w *workRoot) writeFile(rel string, data []byte) error {
 	if _, err := f.Write(data); err != nil {
 		f.Close()
 		return err
+	}
+	if w.audit != nil {
+		if err := f.Sync(); err != nil {
+			f.Close()
+			return err
+		}
+		got, err := io.ReadAll(io.NewSectionReader(f, 0, int64(len(data))+1))
+		opened, openErr := f.Stat()
+		current, pathErr := w.Stat(rel)
+		if err != nil || openErr != nil || pathErr != nil || !os.SameFile(opened, current) || !bytes.Equal(got, data) {
+			f.Close()
+			return errors.New("write verification failed")
+		}
+		verified = true
 	}
 	return f.Close()
 }
@@ -362,12 +415,6 @@ func runConfinedWrite(w *workRoot, input json.RawMessage, _ *actool.ToolContext)
 			return actool.Errorf(fmt.Sprintf("Error: %s is an existing directory, not a file.", in.FilePath)), nil
 		}
 		existed = true
-	}
-	if dir := filepath.Dir(rel); dir != "." {
-		// 0775: the executor group shares the workspace tree (server/execpriv.go).
-		if err := w.MkdirAll(dir, 0o775); err != nil {
-			return actool.Errorf(fmt.Sprintf("Error creating directory: %v", err)), nil
-		}
 	}
 	if err := w.writeFile(rel, []byte(in.Content)); err != nil {
 		return actool.Errorf(fmt.Sprintf("Error writing %s: %v", in.FilePath, err)), nil

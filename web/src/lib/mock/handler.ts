@@ -2594,7 +2594,23 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (seg[0] === "intercept" && seg[1] === "history" && seg.length === 3) {
     const row = mockInterceptHistory.find((r) => r.id === Number(seg[2]));
     if (!row) throw new Error("approval record not found");
-    return { ...row, audit: mockInterceptDetails[row.id] ?? null };
+    const audit = mockInterceptDetails[row.id] ?? null;
+    if (row.id === 94 && audit) {
+      const file = {
+        path: "/demo/reports/summary.md",
+        bytes: 115,
+        sha256: "f68aaf28c3450fa3e55d805d68eace789ed9620d9266af3194f5c4c09164b1f4",
+      };
+      return {
+        ...row,
+        audit,
+        file_audit: [
+          { ...file, stage: "write_planned", time: row.decided_at },
+          { ...file, stage: "write_verified", time: audit.execution_ended_at },
+        ],
+      };
+    }
+    return { ...row, audit };
   }
   if (seg[0] === "intercept" && seg[1] === "pending" && seg.length === 3 && m === "GET")
     return mockInterceptPending.find((p) => p.id === Number(seg[2])) ?? null;

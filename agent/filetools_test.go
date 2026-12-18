@@ -345,3 +345,50 @@ func TestConfinedFileToolsKeepSDKContract(t *testing.T) {
 		}
 	}
 }
+
+func TestConfinedWriteAudit(t *testing.T) {
+	f := newConfinedFixture(t)
+	w, err := openWorkRoot(f.base, f.work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	path := filepath.Join(f.work, "audit", "note")
+	w.audit = func(string, string, []byte) error { return os.ErrPermission }
+	if err := w.writeFile("audit/note", []byte("initial")); err == nil {
+		t.Fatal("write without audit")
+	}
+	if _, err := os.Stat(filepath.Dir(path)); !os.IsNotExist(err) {
+		t.Fatal("directory created before audit")
+	}
+	var events []string
+	w.audit = func(stage, p string, data []byte) error {
+		if p != path {
+			t.Fatalf("wrong path %q", p)
+		}
+		events = append(events, stage+" "+string(data))
+		return nil
+	}
+	if err := w.writeFile("audit/note", []byte("initial")); err != nil {
+		t.Fatal(err)
+	}
+	res, err := runConfinedEdit(w, json.RawMessage(`{"file_path":"audit/note","old_string":"init","new_string":"part"}`), nil)
+	if err != nil || res.IsError {
+		t.Fatal(err, res.Flatten())
+	}
+	want := []string{"write_planned initial", "write_verified initial", "write_planned partial", "write_verified partial"}
+	if !reflect.DeepEqual(events, want) {
+		t.Fatal(events)
+	}
+}
+
+func TestConfinedMissingAuditScope(t *testing.T) {
+	f := newConfinedFixture(t)
+	f.tc.ToolUseID = "missing-scope"
+	if !f.call(t, "Write", map[string]any{"file_path": "unlogged", "content": "test"}).IsError {
+		t.Fatal("SDK write allowed without audit context")
+	}
+	if _, err := os.Stat(filepath.Join(f.work, "unlogged")); !os.IsNotExist(err) {
+		t.Fatal("unexpected write")
+	}
+}

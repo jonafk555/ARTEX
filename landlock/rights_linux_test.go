@@ -76,12 +76,13 @@ func TestRuleRights(t *testing.T) {
 	abi3 := rightsFor(3)
 
 	dir := ruleRights(Read|Write|Execute, true, false, abi3)
+	if dir&(unix.LANDLOCK_ACCESS_FS_REMOVE_FILE|unix.LANDLOCK_ACCESS_FS_REMOVE_DIR) != 0 {
+		t.Fatal("write granted removal")
+	}
 	for _, want := range []uint64{
 		unix.LANDLOCK_ACCESS_FS_READ_FILE,
 		unix.LANDLOCK_ACCESS_FS_READ_DIR,
 		unix.LANDLOCK_ACCESS_FS_WRITE_FILE,
-		unix.LANDLOCK_ACCESS_FS_REMOVE_DIR,
-		unix.LANDLOCK_ACCESS_FS_REMOVE_FILE,
 		unix.LANDLOCK_ACCESS_FS_MAKE_REG,
 		unix.LANDLOCK_ACCESS_FS_MAKE_DIR,
 		unix.LANDLOCK_ACCESS_FS_REFER,

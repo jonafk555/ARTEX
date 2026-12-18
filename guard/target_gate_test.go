@@ -73,7 +73,7 @@ func gateOn(ctx context.Context, taskID string, wait time.Duration) context.Cont
 }
 
 func pre(g *Guard, ctx context.Context, tool, input string) (bool, string) {
-	block, msg, _ := g.Hooks().PreToolUse(ctx, tool, []byte(input))
+	block, msg, _ := ruleHooks(g).PreToolUse(ctx, tool, []byte(input))
 	return block, msg
 }
 

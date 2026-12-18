@@ -89,7 +89,8 @@ func ruleRights(access Access, isDir, isRegular bool, r rights) uint64 {
 	if access&Execute != 0 {
 		allowed |= unix.LANDLOCK_ACCESS_FS_EXECUTE
 	}
-	return allowed & r.handled
+	// Handle removal in the ruleset, but grant it on no path.
+	return allowed & r.handled &^ (unix.LANDLOCK_ACCESS_FS_REMOVE_FILE | unix.LANDLOCK_ACCESS_FS_REMOVE_DIR)
 }
 
 // Restrict applies p to the calling OS thread and to every child it starts

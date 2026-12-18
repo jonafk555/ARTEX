@@ -1,0 +1,23 @@
+# docker compose -f docker-compose.preview.yml up --build -d --wait
+name: artex-preview
+services:
+  preview:
+    build:
+      context: ./web
+      dockerfile: Dockerfile.preview
+    image: artex-preview:local
+    ports:
+      - "127.0.0.1:${ARTEX_PREVIEW_PORT:-3080}:8080"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/system/intercept/approvals/"]
+      interval: 10s
+      timeout: 3s
+      retries: 4
+      start_period: 5s
+    restart: unless-stopped

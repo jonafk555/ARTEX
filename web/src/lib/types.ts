@@ -1772,6 +1772,8 @@ export interface InterceptReviewInput {
 
 // Immutable review snapshot plus separately recorded execution outcome.
 export interface InterceptAudit {
+  human_only?: boolean;
+  red_team_only?: boolean;
   model_input?: InterceptReviewInput;
   model_input_digest?: string;
   run_id?: string;
@@ -1800,6 +1802,13 @@ export interface InterceptAudit {
   execution_ended_at?: string;
 }
 export interface InterceptDetail extends InterceptApprovalRow {
+  file_audit?: {
+    stage: string;
+    path: string;
+    time: string;
+    bytes: number;
+    sha256: string;
+  }[];
   audit: InterceptAudit | null;
   always_allow_prefix?: string; // pending Bash request: the argv prefix "always allow" would allow
 }

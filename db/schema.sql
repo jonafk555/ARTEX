@@ -1742,3 +1742,16 @@ CREATE INDEX IF NOT EXISTS idx_coverage_frontier_task_state ON coverage_frontier
 CREATE INDEX IF NOT EXISTS idx_coverage_frontier_task_asset ON coverage_frontier(task_id, state, asset_id);
 CREATE UNIQUE INDEX IF NOT EXISTS coverage_ledger_task_cell_uidx ON coverage_ledger(task_id, surface, risk_area, vector);
 CREATE UNIQUE INDEX IF NOT EXISTS coverage_frontier_task_cell_uidx ON coverage_frontier(task_id, surface, risk_area, actor, vector);
+
+-- Independent of task deletion. The encrypted payload participates in key rotation.
+CREATE TABLE IF NOT EXISTS agent_audit_events (
+    id BIGSERIAL PRIMARY KEY,
+    recorded_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    task_id TEXT NOT NULL, conversation_id BIGINT NOT NULL, actor TEXT NOT NULL,
+    run_id TEXT NOT NULL, call_id TEXT NOT NULL,
+    tool TEXT NOT NULL, stage TEXT NOT NULL,
+    file_path TEXT NOT NULL, byte_count BIGINT NOT NULL,
+    sha256 TEXT NOT NULL, payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS agent_audit_call ON agent_audit_events(run_id, call_id, id);
+CREATE INDEX IF NOT EXISTS agent_audit_task ON agent_audit_events(task_id, recorded_at);

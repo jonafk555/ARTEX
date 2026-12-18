@@ -640,7 +640,8 @@ type Decision struct {
 	// match the command (the ask stands for it, or outranks it), or the ask is
 	// the built-in approval of a persistent change. Only an operator decides
 	// it, in a Turbo task too.
-	HumanOnly bool
+	HumanOnly   bool
+	RedTeamOnly bool
 }
 
 // --- LLM fallback judge ---
@@ -1232,6 +1233,10 @@ func (i *Interceptor) Log(ctx context.Context, convID int64, dec Decision, toolN
 // is already waiting when the mode is switched on is accepted on the next poll.
 // A human-only ask (Decision.HumanOnly) waits for an operator as before.
 func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision, toolName string, input []byte) bool {
+	if dec.RedTeamOnly {
+		dec.HumanOnly = true
+		dec.TimeoutAction = "deny"
+	}
 	ruleID := dec.RuleID
 	taskID, agentName := taskInfoFromCtx(ctx)
 	taskEmit := taskEmitFromCtx(ctx)
@@ -1242,6 +1247,13 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 		return false
 	}
 
+	approved := func(allowed bool) bool {
+		if !allowed || !dec.RedTeamOnly {
+			return allowed
+		}
+		p, err := i.db.GetInterceptDetail(pendingID)
+		return err == nil && p != nil && p.Status == "allowed" && p.DecidedBy == "human" && p.Audit != nil && p.Audit.RedTeamOnly && redTeamReviewer(p.Audit.Approver)
+	}
 	i.bindResult(ctx, pendingID, audit)
 	ch := i.pending.add(pendingID)
 	defer i.pending.remove(pendingID, ch)
@@ -1249,7 +1261,7 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 	// registered. Re-read after registration so that decision cannot be lost;
 	// later decisions will be delivered through ch.
 	if saved, err := i.db.GetInterceptDetail(pendingID); err == nil && saved != nil && saved.Status != "pending" {
-		return saved.Status == "allowed" || (saved.Audit != nil && saved.Audit.EffectiveAction == "allow")
+		return approved(saved.Status == "allowed" || (saved.Audit != nil && saved.Audit.EffectiveAction == "allow"))
 	}
 
 	detail, _ := json.Marshal(map[string]any{
@@ -1303,7 +1315,7 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 	for {
 		select {
 		case allowed := <-ch:
-			return allowed
+			return approved(allowed)
 		case <-turboPoll:
 			if turbo() && i.turboAccept(pendingID) == nil {
 				return true
@@ -1320,7 +1332,7 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 			}
 			if !resolved {
 				detail, err := i.db.GetInterceptDetail(pendingID)
-				return err == nil && detail != nil && (detail.Status == "allowed" || (detail.Audit != nil && detail.Audit.EffectiveAction == "allow"))
+				return approved(err == nil && detail != nil && (detail.Status == "allowed" || (detail.Audit != nil && detail.Audit.EffectiveAction == "allow")))
 			}
 			return allowed
 		case <-ctx.Done():
@@ -1347,6 +1359,18 @@ var ErrTargetAddressBlocked = errors.New("the approved name resolves to an addre
 // both values go to the pin: a decision is the only thing that creates a pin,
 // a human one here, an automatic one in turboAccept.
 func (i *Interceptor) Decide(pendingID int64, allowed bool, approver, remoteAddr string) error {
+	if allowed {
+		p, err := i.db.GetInterceptDetail(pendingID)
+		if err != nil {
+			return err
+		}
+		if p == nil || p.Status != "pending" {
+			return ErrAlreadyDecided
+		}
+		if p.Audit != nil && p.Audit.RedTeamOnly && !redTeamReviewer(approver) {
+			return ErrRedTeamRequired
+		}
+	}
 	return i.decide(pendingID, allowed, false, approver, remoteAddr)
 }
 
